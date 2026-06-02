@@ -2,8 +2,9 @@
 //! and populates caches/metadata for downstream consumers.
 
 use std::{
+    fs::File,
     io::{self, BufRead, Cursor, ErrorKind, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -40,6 +41,39 @@ use crate::{
     utils::CountingReader,
     zstdelta,
 };
+
+/// Object count summary produced by decoding a pack file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackStats {
+    /// Total number of objects emitted by the decoder after delta reconstruction.
+    pub total: usize,
+    /// Number of commit objects.
+    pub commits: usize,
+    /// Number of tree objects.
+    pub trees: usize,
+    /// Number of blob objects.
+    pub blobs: usize,
+    /// Number of tag objects.
+    pub tags: usize,
+    /// Number of objects that were stored as delta entries in the pack.
+    pub deltas: usize,
+}
+
+impl PackStats {
+    fn record(&mut self, entry: &MetaAttached<Entry, EntryMeta>) {
+        self.total += 1;
+        match entry.inner.obj_type {
+            ObjectType::Commit => self.commits += 1,
+            ObjectType::Tree => self.trees += 1,
+            ObjectType::Blob => self.blobs += 1,
+            ObjectType::Tag => self.tags += 1,
+            _ => {}
+        }
+        if entry.meta.is_delta.unwrap_or(false) {
+            self.deltas += 1;
+        }
+    }
+}
 
 /// A reader that counts bytes read and computes CRC32 checksum.
 /// which is used to verify the integrity of decompressed data.
@@ -563,7 +597,35 @@ impl Pack {
         Ok(())
     }
 
-    /// Decode a Pack in a new thread and send the CacheObjects while decoding.
+    /// Decode a pack file from disk and return a simple object type summary.
+    ///
+    /// This helper intentionally reuses [`Pack::decode`] so header validation,
+    /// zlib inflation, delta waiting, delta reconstruction, trailer hash checking,
+    /// cache cleanup, and all decode error paths remain centralized in the main
+    /// decoder.
+    pub fn stats_from_file(path: impl AsRef<Path>) -> Result<PackStats, GitError> {
+        let file = File::open(path.as_ref())?;
+        let mut reader = io::BufReader::new(file);
+        let mut pack = Pack::new(None, None, None, true);
+        let stats = Arc::new(std::sync::Mutex::new(PackStats::default()));
+        let stats_for_callback = stats.clone();
+
+        pack.decode(
+            &mut reader,
+            move |entry| {
+                if let Ok(mut stats) = stats_for_callback.lock() {
+                    stats.record(&entry);
+                }
+            },
+            None::<fn(ObjectHash)>,
+        )?;
+
+        Ok(*stats.lock().map_err(|_| {
+            GitError::CustomError("pack stats mutex was poisoned during decode".to_string())
+        })?)
+    }
+
+    /// Decodes a Pack in a new thread and send the CacheObjects while decoding.
     /// <br> Attention: It will consume the `pack` and return in a JoinHandle.
     pub fn decode_async(
         mut self,
@@ -806,9 +868,11 @@ mod tests {
 
     use flate2::{Compression, write::ZlibEncoder};
     use futures_util::TryStreamExt;
+    use sha1::{Digest, Sha1};
     use tokio_util::io::ReaderStream;
 
     use crate::{
+        errors::GitError,
         hash::{HashKind, ObjectHash, set_hash_kind_for_test},
         internal::pack::{Pack, tests::init_logger},
     };
@@ -860,6 +924,135 @@ mod tests {
             let _p = Pack::new(Some(1), Some(mem_limit), Some(tmp), true);
         });
         assert!(result.is_ok(), "Pack::new should not panic on 32-bit");
+    }
+
+    fn write_minimal_sha1_blob_pack() -> tempfile::NamedTempFile {
+        let mut object = Vec::new();
+        object.push(0x30 | 5);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"hello").unwrap();
+        object.extend_from_slice(&encoder.finish().unwrap());
+
+        let mut pack_without_trailer = Vec::new();
+        pack_without_trailer.extend_from_slice(b"PACK");
+        pack_without_trailer.extend_from_slice(&2u32.to_be_bytes());
+        pack_without_trailer.extend_from_slice(&1u32.to_be_bytes());
+        pack_without_trailer.extend_from_slice(&object);
+
+        let trailer = Sha1::digest(&pack_without_trailer);
+        let mut pack_data = pack_without_trailer;
+        pack_data.extend_from_slice(&trailer);
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&pack_data).unwrap();
+        file
+    }
+
+    #[test]
+    fn test_pack_stats_from_generated_minimal_pack() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let pack_file = write_minimal_sha1_blob_pack();
+
+        let stats = Pack::stats_from_file(pack_file.path()).unwrap();
+        println!(
+            "generated-minimal.pack => total={}, commits={}, trees={}, blobs={}, tags={}, deltas={}",
+            stats.total, stats.commits, stats.trees, stats.blobs, stats.tags, stats.deltas
+        );
+
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.blobs, 1);
+        assert_eq!(stats.commits, 0);
+        assert_eq!(stats.trees, 0);
+        assert_eq!(stats.tags, 0);
+        assert_eq!(stats.deltas, 0);
+    }
+
+    #[test]
+    fn test_pack_stats_from_file_all_pack_fixtures() {
+        let packs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/packs");
+        let mut tested = 0usize;
+        let mut skipped_lfs_pointers = 0usize;
+
+        for entry in fs::read_dir(&packs_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("pack") {
+                continue;
+            }
+
+            let hash_kind = match path.file_name().and_then(|name| name.to_str()) {
+                Some(name) if name.contains("sha256") => HashKind::Sha256,
+                _ => HashKind::Sha1,
+            };
+            let _guard = set_hash_kind_for_test(hash_kind);
+
+            let mut file = fs::File::open(&path).unwrap();
+            let mut magic = [0; 4];
+            file.read_exact(&mut magic).unwrap();
+            if magic != *b"PACK" {
+                skipped_lfs_pointers += 1;
+                eprintln!(
+                    "skipping {:?} because fixture is not materialized by Git LFS",
+                    path.file_name().unwrap()
+                );
+                continue;
+            }
+
+            let stats = Pack::stats_from_file(&path).unwrap();
+            println!(
+                "{} => total={}, commits={}, trees={}, blobs={}, tags={}, deltas={}",
+                path.file_name().unwrap().to_string_lossy(),
+                stats.total,
+                stats.commits,
+                stats.trees,
+                stats.blobs,
+                stats.tags,
+                stats.deltas
+            );
+
+            assert!(stats.total > 0, "{:?} should contain objects", path);
+            assert_eq!(
+                stats.commits + stats.trees + stats.blobs + stats.tags,
+                stats.total,
+                "{:?} object type counts should add up to total",
+                path
+            );
+            assert!(
+                stats.deltas <= stats.total,
+                "{:?} delta count cannot exceed total objects",
+                path
+            );
+            tested += 1;
+        }
+
+        if tested == 0 {
+            eprintln!(
+                "skipped all {skipped_lfs_pointers} pack fixtures because they are not materialized by Git LFS"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pack_stats_from_file_missing_file() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/packs/does-not-exist.pack");
+
+        let err = Pack::stats_from_file(path).unwrap_err();
+        println!("missing-file error => {err}");
+
+        assert!(matches!(err, GitError::IOError(_)));
+    }
+
+    #[test]
+    fn test_pack_stats_from_file_invalid_pack() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"not a pack file").unwrap();
+
+        let err = Pack::stats_from_file(file.path()).unwrap_err();
+        println!("invalid-pack error => {err}");
+
+        assert!(matches!(err, GitError::InvalidPackHeader(_)));
     }
 
     /// Helper function to run decode tests without delta objects
